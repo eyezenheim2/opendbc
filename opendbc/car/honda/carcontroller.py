@@ -1166,6 +1166,12 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
             else:
               self.gasfactor_before_gasmax = self.gasfactor
               self.windfactor_before_gasmax = self.windfactor
+          # near a stop, a negative target must never become a gas request. The hill and learned
+          # gasalpha offsets (~0.27 each on the Accord 11G) can outweigh a gentle planner decel at
+          # crawl speed, dropping BRAKE_REQUEST and sending gas: the car surges ~0.5 m/s2 and stops twice.
+          # Applied after the learners so their behaviour is unchanged; launches have targetaccel > 0.
+          if targetaccel < 0.0 and CS.out.vEgo < 3.0:
+            gas_pedal_force = min(gas_pedal_force, -1e-3)
           self.gas = float(np.interp((gas_pedal_force) * self.gasfactor,
                                      [0, self.params.BOSCH_GAS_LOOKUP_BP[1]], self.params.BOSCH_GAS_LOOKUP_V))
 
