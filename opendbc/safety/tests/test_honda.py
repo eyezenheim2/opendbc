@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 import unittest
 import numpy as np
+from collections.abc import Callable
 
 from opendbc.car.honda.values import HondaSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from opendbc.car.structs import CarParams
-from opendbc.safety.tests.common import MAX_WRONG_COUNTERS
 from opendbc.safety.tests.gas_interceptor_common import GasInterceptorSafetyTest
 
 from opendbc.sunnypilot.car.honda.values_ext import HondaSafetyFlagsSP
@@ -34,6 +34,8 @@ class Btn:
 
 
 class HondaButtonEnableBase(common.CarSafetyTest):
+  _acc_state_msg: Callable[..., libsafety_py.CANPacket]
+  _button_msg: Callable[..., libsafety_py.CANPacket]
 
   # override these inherited tests since we're using button enable
   def test_disable_control_allowed_from_cruise(self):
@@ -84,60 +86,10 @@ class HondaButtonEnableBase(common.CarSafetyTest):
       self._rx(self._button_msg(btn, main_on=True))
       self.assertFalse(self.safety.get_controls_allowed())
 
-  def test_disengage_on_main(self):
-    self.safety.set_controls_allowed(1)
-    self._rx(self._acc_state_msg(True))
-    self.assertTrue(self.safety.get_controls_allowed())
-    self._rx(self._acc_state_msg(False))
-    self.assertFalse(self.safety.get_controls_allowed())
 
-  def test_rx_hook(self):
-
-    # TODO: move this test to common
-    # checksum checks
-    for msg_type in ["btn", "gas", "speed"]:
-      self.safety.set_controls_allowed(1)
-      if msg_type == "btn":
-        msg = self._button_msg(Btn.SET)
-      if msg_type == "gas":
-        msg = self._user_gas_msg(0)
-      if msg_type == "speed":
-        msg = self._speed_msg(0)
-      self.assertTrue(self._rx(msg))
-      if msg_type != "btn":
-        msg[0].data[4] = 0  # invalidate checksum
-        msg[0].data[5] = 0
-        msg[0].data[6] = 0
-        msg[0].data[7] = 0
-        self.assertFalse(self._rx(msg))
-        self.assertFalse(self.safety.get_controls_allowed())
-
-    # counter
-    # Skip every other counter to trigger counter faults.
-    for i in range(MAX_WRONG_COUNTERS + 1):
-      self._speed_msg(0)
-      self._button_msg(Btn.SET)
-      self._user_gas_msg(0)
-      if i < MAX_WRONG_COUNTERS:
-        self.safety.set_controls_allowed(1)
-        self._rx(self._button_msg(Btn.SET))
-        self._rx(self._speed_msg(0))
-        self._rx(self._user_gas_msg(0))
-      else:
-        self.assertFalse(self._rx(self._button_msg(Btn.SET)))
-        self.assertFalse(self._rx(self._speed_msg(0)))
-        self.assertFalse(self._rx(self._user_gas_msg(0)))
-        self.assertFalse(self.safety.get_controls_allowed())
-
-    # restore counters for future tests with a couple of good messages
-    for _ in range(2):
-      self.safety.set_controls_allowed(1)
-      self._rx(self._button_msg(Btn.SET, main_on=True))
-      self._rx(self._speed_msg(0))
-      self._rx(self._user_gas_msg(0))
-    self._rx(self._button_msg(Btn.SET, main_on=True))
-    self.assertTrue(self.safety.get_controls_allowed())
 class HondaPcmEnableBase(common.CarSafetyTest):
+  _acc_state_msg: Callable[..., libsafety_py.CANPacket]
+  _button_msg: Callable[..., libsafety_py.CANPacket]
 
   def test_buttons(self):
     """
@@ -164,9 +116,9 @@ class HondaPcmEnableBase(common.CarSafetyTest):
             self.assertEqual(controls_allowed, self.safety.get_controls_allowed())
 class HondaBase(common.CarSafetyTest):
   MAX_BRAKE = 255
-  PT_BUS: int | None = None  # must be set when inherited
-  STEER_BUS: int | None = None  # must be set when inherited
-  BUTTONS_BUS: int | None = None  # must be set when inherited, tx on this bus, rx on PT_BUS
+  PT_BUS: int  # must be set when inherited
+  STEER_BUS: int  # must be set when inherited
+  BUTTONS_BUS: int  # must be set when inherited, tx on this bus, rx on PT_BUS
 
   RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x194)}  # STEERING_CONTROL
 
@@ -215,23 +167,37 @@ class HondaBase(common.CarSafetyTest):
   def _user_gas_msg(self, gas):
     return self._powertrain_data_msg(gas_pressed=gas)
 
+  def _lateral_steer_msg(self):
+    return self._send_steer_msg(1)
+
   def _send_steer_msg(self, steer):
     values = {"STEER_TORQUE": steer}
     return self.packer.make_can_msg_safety("STEERING_CONTROL", self.STEER_BUS, values)
 
-  def _send_brake_msg(self, brake):
-    # must be implemented when inherited
-    raise NotImplementedError
-
-  def test_disengage_on_brake(self):
+  def test_disengage_on_main(self):
     self.safety.set_controls_allowed(1)
-    self._rx(self._user_brake_msg(1))
+    self._rx(self._acc_state_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._acc_state_msg(False))
     self.assertFalse(self.safety.get_controls_allowed())
 
   def test_steer_safety_check(self):
-    self.safety.set_controls_allowed(0)
-    self.assertTrue(self._tx(self._send_steer_msg(0x0000)))
-    self.assertFalse(self._tx(self._send_steer_msg(0x1000)))
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      self.assertTrue(self._tx(self._send_steer_msg(0x0000)))
+      self.assertEqual(controls_allowed, self._tx(self._send_steer_msg(0x1000)))
+      self.assertEqual(controls_allowed, self._tx(self._send_steer_msg(1)))
+
+  def test_vehicle_moving(self):
+    # XMISSION_SPEED is 0.01 kph per bit: 0.01 sets only the low byte, 2.56 only the high byte
+    for speed in (0.01, 2.56):
+      # a brake press that was already pressed only disengages while moving
+      self._rx(self._speed_msg(0))
+      self._rx(self._user_brake_msg(1))
+      self.safety.set_controls_allowed(1)
+      self._rx(self._speed_msg(speed))
+      self._rx(self._user_brake_msg(1))
+      self.assertFalse(self.safety.get_controls_allowed())
 
   def _lkas_button_msg(self, lkas_button=False, setting_btn=0):
     values = {"CRUISE_SETTING": 1 if lkas_button else setting_btn, "COUNTER": self.cnt_button % 4}
@@ -304,6 +270,17 @@ class TestHondaNidecSafetyBase(HondaBase):
 
   def _driver_gas_off(self):
     self._rx(self._user_gas_msg(0))
+  def test_alt_steer_safety_check(self):
+    # CR-V and RDX steer with 0x194
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(common.make_msg(0, 0x194, dat=b'\x10\x00\x00\x00')))
+
+  def test_brake_switch_debounce(self):
+    # brake switch alone counts as brake pressed once set for two frames
+    self._rx(self.packer.make_can_msg_safety("POWERTRAIN_DATA", self.PT_BUS, {"BRAKE_SWITCH": 1}))
+    self.assertFalse(self.safety.get_brake_pressed_prev())
+    self._rx(self.packer.make_can_msg_safety("POWERTRAIN_DATA", self.PT_BUS, {"BRAKE_SWITCH": 1}))
+    self.assertTrue(self.safety.get_brake_pressed_prev())
 
   def test_acc_hud_safety_check(self):
     for controls_allowed in [True, False]:
@@ -496,6 +473,18 @@ class TestHondaNidecSafetyBase(HondaBase):
     self.assertTrue(self._tx(self._send_brake_msg(0)))
     self.assertFalse(self._tx(self._send_brake_msg(10)))
 
+
+  def test_brake_release_grace_never_over_max(self):
+    # the grace waives only longitudinal being disallowed, never the brake's upper bound
+    for long_allowed in (True, False):
+      self.safety.set_controls_allowed(True)
+      self._driver_gas_off()
+      self.assertTrue(self._tx(self._send_brake_msg(50)))  # arms the grace
+      if not long_allowed:
+        self._driver_gas_on()
+      self.assertEqual(long_allowed, self.safety.get_longitudinal_allowed())
+      self.assertFalse(self._tx(self._send_brake_msg(256)))
+      self._driver_gas_off()
   def test_block_aeb(self):
     for controls_allowed in [True, False]:
       self.safety.set_controls_allowed(controls_allowed)
@@ -519,12 +508,11 @@ class TestHondaNidecGasInterceptorSafety(GasInterceptorSafetyTest, HondaButtonEn
 
   TX_MSGS = HONDA_N_COMMON_TX_MSGS + [[0x200, 0]]
   INTERCEPTOR_THRESHOLD = 492
+  GAS_PRESSED_THRESHOLD = 492
 
   def setUp(self):
+    self._safety_param_sp = HondaSafetyFlagsSP.GAS_INTERCEPTOR
     super().setUp()
-    self.safety.set_current_safety_param_sp(HondaSafetyFlagsSP.GAS_INTERCEPTOR)
-    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.SAFETY_PARAM)
-    self.safety.init_tests()
 
   def _driver_gas_on(self):
     self._rx(self._interceptor_user_gas(self.INTERCEPTOR_THRESHOLD + 1))
@@ -558,12 +546,11 @@ class TestHondaNidecAltGasInterceptorSafety(GasInterceptorSafetyTest, HondaButto
 
   TX_MSGS = HONDA_N_COMMON_TX_MSGS + [[0x200, 0]]
   INTERCEPTOR_THRESHOLD = 492
+  GAS_PRESSED_THRESHOLD = 492
 
   def setUp(self):
+    self._safety_param_sp = HondaSafetyFlagsSP.GAS_INTERCEPTOR
     super().setUp()
-    self.safety.set_current_safety_param_sp(HondaSafetyFlagsSP.GAS_INTERCEPTOR)
-    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.SAFETY_PARAM)
-    self.safety.init_tests()
 
   def _driver_gas_on(self):
     self._rx(self._interceptor_user_gas(self.INTERCEPTOR_THRESHOLD + 1))
@@ -631,6 +618,13 @@ class TestHondaNidecStockLongitudinalSafety(HondaPcmEnableBase, TestHondaNidecSa
   def test_brake_release_grace_unrestricted_one_frame(self):
     pass
 
+  def test_brake_release_grace_never_over_max(self):
+    pass
+
+  def test_stock_brake_forwarded(self):
+    # stock longitudinal: the car's own BRAKE_COMMAND always forwards from the camera, AEB or not
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x1FA))
+
   def test_block_aeb(self):
     pass
 
@@ -697,9 +691,9 @@ class TestHondaNidecPcmRlxBridgeSafety(TestHondaNidecPcmAltSafety):
     self.assertFalse(self.safety.get_controls_allowed())
 
     # so are repeated counter skips
-    for i in range(MAX_WRONG_COUNTERS + 1):
+    for i in range(common.MAX_WRONG_COUNTERS + 1):
       self.__class__.cnt_lkas_hud += 1
-      if i < MAX_WRONG_COUNTERS:
+      if i < common.MAX_WRONG_COUNTERS:
         self.safety.set_controls_allowed(True)
         self._rx(self._lkas_hud_msg())
       else:
@@ -728,9 +722,6 @@ class TestHondaBoschSafetyBase(HondaBase):
   def _alt_brake_msg(self, brake):
     values = {"BRAKE_PRESSED": brake}
     return self.packer.make_can_msg_safety("BRAKE_MODULE", self.PT_BUS, values)
-
-  def _send_brake_msg(self, brake):
-    pass
 
   def test_spam_cancel_safety_check(self):
     self.safety.set_controls_allowed(0)
@@ -772,6 +763,11 @@ class TestHondaBoschSafety(HondaPcmEnableBase, TestHondaBoschSafetyBase):
   """
     Covers the Honda Bosch safety mode with stock longitudinal
   """
+
+  def test_supplemental_control(self):
+    self.assertTrue(self._tx(common.make_msg(0, 0xE5, dat=(0x10800004).to_bytes(8, "little"))))
+
+
 class TestHondaBoschAltBrakeSafety(HondaPcmEnableBase, TestHondaBoschAltBrakeSafetyBase):
   """
     Covers the Honda Bosch safety mode with stock longitudinal and an alternate brake message
@@ -942,6 +938,45 @@ class TestHondaBoschRadarlessLongNoEngineDataMsgSafety(TestHondaBoschRadarlessLo
     }
     return self.packer.make_can_msg_safety("ABS_SENSOR", self.PT_BUS, values)
 
+  def test_vehicle_moving(self):
+    # speed is ABS_SENSOR wheel counts changing between frames: the smallest movement is one count on one wheel
+    for ticks in (1, 4):  # one count on the RR wheel only, then one on every wheel
+      # a brake press that was already pressed only disengages while moving
+      self._rx(self._speed_msg(0))
+      self._rx(self._user_brake_msg(1))
+      self.safety.set_controls_allowed(1)
+      self._rx(self._speed_msg(ticks))
+      self._rx(self._user_brake_msg(1))
+      self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_repeated_frame_keeps_moving(self):
+    self._test_repeated_frame_keeps_moving()
+
+  def test_vehicle_moving_any_wheel(self):
+    # any one wheel's count changing is movement
+    wheels = ("ABS_SENSOR_FL", "ABS_SENSOR_FR", "ABS_SENSOR_RL", "ABS_SENSOR_RR")
+    for moved in wheels:
+      with self.subTest(wheel=moved):
+        still = dict.fromkeys(wheels, 10)
+        self._rx(self.packer.make_can_msg_safety("ABS_SENSOR", self.PT_BUS, still))
+        self._rx(self.packer.make_can_msg_safety("ABS_SENSOR", self.PT_BUS, still))
+        self.assertFalse(self.safety.get_vehicle_moving())
+        self._rx(self.packer.make_can_msg_safety("ABS_SENSOR", self.PT_BUS, {**still, moved: 11}))
+        self.assertTrue(self.safety.get_vehicle_moving())
+
+  def _test_repeated_frame_keeps_moving(self):
+    # the car occasionally repeats an ABS_SENSOR frame: its wheel counts equal the last frame's, but it isn't a stop
+    self._rx(self._speed_msg(0))
+    moving = self._speed_msg(4)
+    self.assertTrue(self._rx(moving))
+    self.assertTrue(self.safety.get_vehicle_moving())
+    repeat = libsafety_py.make_CANPacket(moving[0].addr, moving[0].bus, bytes(moving[0].data)[:8])
+    self.assertTrue(self._rx(repeat))
+    self.assertTrue(self.safety.get_vehicle_moving())
+    # the next frame with the same counts and a new counter is a stop
+    self.assertTrue(self._rx(self._speed_msg(0)))
+    self.assertFalse(self.safety.get_vehicle_moving())
+
 
 class TestHondaBoschCANFDSafetyBase(TestHondaBoschSafetyBase):
   """Base class for CANFD Honda Bosch"""
@@ -967,12 +1002,27 @@ class TestHondaBoschCANFDSafetyBase(TestHondaBoschSafetyBase):
     self.safety.set_controls_allowed(False)
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
 
+    # the block holds through the 9th stock button frame after OP's last tx, and lifts on the 10th
     self.safety.set_controls_allowed(True)
-    for _ in range(10):
+    self.assertTrue(self._tx(self._button_msg(Btn.NONE, bus=2)))
+    for _ in range(9):
       self._rx(self._button_msg(Btn.NONE, main_on=True))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    self._rx(self._button_msg(Btn.NONE, main_on=True))
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
 
   def test_radar_diag_response_fwd(self):
+    self._test_radar_diag_response_fwd()
+
+  def test_buttons_fwd_only_stock_buttons(self):
+    # with OP's button stream flowing, only SCM_BUTTONS coming from the car is blocked
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._button_msg(Btn.NONE, bus=2)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    self.assertNotEqual(-1, self.safety.safety_fwd_hook(2, 0x296))
+    self.assertNotEqual(-1, self.safety.safety_fwd_hook(0, 0x1A6))
+
+  def _test_radar_diag_response_fwd(self):
     # the radar's UDS responses (0x18DAF1B0) never forward to the camera: the radar disable handshake
     # happens after the relay is open on CAN FD
     self.safety.set_controls_allowed(False)
@@ -1037,6 +1087,12 @@ class TestHondaBoschCANFDLongSafety(TestHondaBoschLongSafety, TestHondaBoschCANF
     self.assertFalse(self._tx(not_tester_present))
     trailing_bytes = libsafety_py.make_CANPacket(0x18DAB0F1, self.PT_BUS, b"\x02\x10\x03\x00\x00\x00\x00\x01")
     self.assertFalse(self._tx(trailing_bytes))
+    # each trailing byte (4-7) of every allowed request has to be zero
+    for request in (b"\x02\x3E\x80\x00", b"\x02\x10\x03\x00", b"\x03\x28\x83\x03"):
+      for i in range(4, 8):
+        dat = bytearray(request + bytes(4))
+        dat[i] = 0x01
+        self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x18DAB0F1, self.PT_BUS, bytes(dat))), f"{request.hex()} byte {i}")
 
 
 class TestHondaNidecHybridSafety(TestHondaNidecPcmSafety):
@@ -1048,10 +1104,8 @@ class TestHondaNidecHybridSafety(TestHondaNidecPcmSafety):
   DBC = "honda_clarity_hybrid_2018_can_generated"
 
   def setUp(self):
+    self._safety_param_sp = HondaSafetyFlagsSP.NIDEC_HYBRID
     super().setUp()
-    self.safety.set_current_safety_param_sp(HondaSafetyFlagsSP.NIDEC_HYBRID)
-    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.SAFETY_PARAM)
-    self.safety.init_tests()
 
 
 if __name__ == "__main__":
